@@ -1,9 +1,82 @@
-# Chatting_APP_HLD
+# ⚡ Relay — Real-Time Chat System
 
-High-Level Design (HLD) documentation for a scalable real-time chatting application supporting **Auth**, **One-to-One Chat**, **Group Chat**, and **Notifications**.
+A full-stack, real-time messaging application built with **Next.js 16**, **FastAPI**, **PostgreSQL**, **Redis**, and **Nginx** 🚀
 
-## Documentation
-- [API Design](docs/API_DESIGN.md) — REST endpoints (`/auth`, `/chats/direct`, `/chats/groups`, `/notifications`) and WebSocket events (`/ws`).
-- [High-Level Design](docs/HLD.md) — System architecture and sequence diagrams for 1-on-1, group fan-out, offline sync, and presence.
-- [Database Schema](docs/DATABASE_SCHEMA.md) — PostgreSQL tables, relationships, and indexes.
-- [Caching, Media & Scaling](docs/SCALING_AND_CACHING.md) — Redis caching keys, presigned S3 media flow, scaling stages, and reliability checklist.
+> 📚 **System Design Reference:** [Designing a Scalable Chat System](https://towardsdev.com/designing-a-scalable-chat-system-3e99024e15a9)
+
+---
+
+## ✨ Features
+
+- 💬 **One-on-One & Group Chats:** Direct messages and multi-member group channels with invite support.
+- 📝 **Long-Form Messaging:** Send and receive messages up to **100,000 characters** with idempotent `client_message_id` delivery, editing, deleting, and read/delivery receipts (`✓` / `✓✓`).
+- 🟢 **Live Presence:** Real-time online/offline status and typing indicators over WebSockets.
+- 📴 **Offline Support:** Read cached conversation history when offline; sending is paused until the WebSocket reconnects.
+- 🔐 **Auth & Notifications:** JWT access/refresh authentication and an unread notifications inbox.
+- ⚖️ **Load-Balanced Backend:** Nginx reverse proxy distributing HTTP & WebSocket traffic across multiple FastAPI nodes, backed by Redis and PostgreSQL.
+
+---
+
+## 🏗️ Architecture
+
+```text
+                        ┌──────────────────────────────┐
+                        │     Nginx Load Balancer      │
+                        │   (HTTP + WebSocket Proxy)   │
+                        └──────────────┬───────────────┘
+                                       │
+                        ┌──────────────┴───────────────┐
+                        ▼                              ▼
+               ┌────────────────┐             ┌────────────────┐
+               │   backend-1    │             │   backend-2    │
+               │ FastAPI + /ws  │             │ FastAPI + /ws  │
+               └────────┬───────┘             └────────┬───────┘
+                        │                              │
+                        └──────────────┬───────────────┘
+                                       │
+                        ┌──────────────┴───────────────┐
+                        ▼                              ▼
+              ┌──────────────────┐           ┌──────────────────┐
+              │      Redis       │           │    PostgreSQL    │
+              │ Presence & Cache │           │ Permanent History│
+              └──────────────────┘           └──────────────────┘
+```
+
+---
+
+## 🚀 How to Run
+
+### 1. Start the Backend Stack (Nginx + Backend + PostgreSQL + Redis)
+```bash
+docker compose up --build
+```
+Or run multiple backend instances / custom ports:
+```bash
+# Scale backend replicas behind Nginx
+docker compose up --build --scale backend=2
+
+# Or run a single backend on a custom port
+BACKEND_PORT=8001 docker compose up backend
+```
+
+### 2. Start the Frontend
+```bash
+cd frontend
+npm install
+npm run dev
+```
+Open **http://localhost:3000** in your browser.
+
+---
+
+## 📁 Project Structure
+
+- `frontend/` — Next.js 16 + React 19 + Tailwind CSS v4 web client.
+- `backend/` — FastAPI async API & WebSocket server (`auth`, `users`, `direct_chats`, `groups`, `notifications`, `ws`).
+- `infra/nginx/` — Nginx reverse proxy & WebSocket load balancer configuration.
+- `.github/workflows/` — GitHub Actions CI pipeline (`tsc`, `eslint`, `next build`, `pytest`, `docker compose`).
+- `docs/` — Architecture & design specs:
+  - [High-Level Design](docs/HLD.md)
+  - [API Design](docs/API_DESIGN.md)
+  - [Database Schema](docs/DATABASE_SCHEMA.md)
+  - [Scaling & Caching](docs/SCALING_AND_CACHING.md)
