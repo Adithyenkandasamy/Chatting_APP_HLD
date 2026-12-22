@@ -4,12 +4,23 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, getWsUrl } from "@/lib/api";
 import type {
   ActiveChat,
+  ConnectionState,
   DirectChat,
   Group,
+  GroupDetail,
   Message,
+  NotificationItem,
   Presence,
   User,
 } from "@/lib/types";
+import { AddMemberModal } from "./AddMemberModal";
+import { Avatar } from "./Avatar";
+import { Composer } from "./Composer";
+import { CreateGroupModal } from "./CreateGroupModal";
+import { ArrowLeftIcon, BellIcon, UsersIcon, XIcon } from "./Icons";
+import { MessageList } from "./MessageList";
+import { NotificationsDrawer } from "./NotificationsDrawer";
+import { Sidebar } from "./Sidebar";
 
 interface ChatAppProps {
   me: User;
@@ -20,37 +31,75 @@ interface ChatAppProps {
 export function ChatApp({ me, token, onLogout }: ChatAppProps) {
   const [directChats, setDirectChats] = useState<DirectChat[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
+  const [loadingChats, setLoadingChats] = useState(true);
+
   const [activeChat, setActiveChat] = useState<ActiveChat | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
-  const [presenceLabel, setPresenceLabel] = useState("");
-  const [wsConnected, setWsConnected] = useState(false);
-  const [typingText, setTypingText] = useState("");
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [senderNames, setSenderNames] = useState<Record<string, string>>({});
+
+  const [presenceMap, setPresenceMap] = useState<
+    Record<string, "online" | "offline">
+  >({});
+  const [connectionState, setConnectionState] =
+    useState<ConnectionState>("connecting");
+  const [typingChatId, setTypingChatId] = useState<string | null>(null);
+
   const [notifCount, setNotifCount] = useState(0);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [loadingNotifs, setLoadingNotifs] = useState(false);
+
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [addMemberOpen, setAddMemberOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<User[]>([]);
+  const [searching, setSearching] = useState(false);
+
   const [draft, setDraft] = useState("");
+  const [errorBanner, setErrorBanner] = useState("");
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeChatRef = useRef<ActiveChat | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const remoteTypingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const directChatsRef = useRef<DirectChat[]>([]);
+  const groupsRef = useRef<Group[]>([]);
+  const restoredChatRef = useRef(false);
+  const hasOpenedWsRef = useRef(false);
+  const storageKey = `relay_last_chat_${me.id}`;
 
   useEffect(() => {
     activeChatRef.current = activeChat;
   }, [activeChat]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    directChatsRef.current = directChats;
+  }, [directChats]);
+
+  useEffect(() => {
+    groupsRef.current = groups;
+  }, [groups]);
 
   const loadChats = useCallback(async () => {
-    const [directRes, groupRes] = await Promise.all([
-      apiFetch<{ items: DirectChat[] }>("/api/v1/chats/direct", token),
-      apiFetch<{ items: Group[] }>("/api/v1/chats/groups", token),
-    ]);
-    setDirectChats(directRes.items || []);
-    setGroups(groupRes.items || []);
+    try {
+      const [directRes, groupRes] = await Promise.all([
+        apiFetch<{ items: DirectChat[] }>("/api/v1/chats/direct", token),
+        apiFetch<{ items: Group[] }>("/api/v1/chats/groups", token),
+      ]);
+      setDirectChats(directRes.items || []);
+      setGroups(groupRes.items || []);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Failed to load conversations."
+      );
+    } finally {
+      setLoadingChats(false);
+    }
   }, [token]);
 
   const loadNotifCount = useCallback(async () => {
@@ -61,141 +110,414 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
       );
       setNotifCount(res.unread_count);
     } catch {
-      // Ignore notification fetch error during initial load
+      // Ignore notification fetch error during background refresh
     }
   }, [token]);
 
   useEffect(() => {
-    loadChats();
-    loadNotifCount();
+    const timer = setTimeout(() => {
+      void loadChats();
+      void loadNotifCount();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [loadChats, loadNotifCount]);
 
-  // WebSocket lifecycle
+  // Debounced user search
   useEffect(() => {
-    const ws = new WebSocket(getWsUrl(token));
-    wsRef.current = ws;
+    const q = searchQuery.trim();
+    if (!q) {
+      return;
+    }
 
-    let pingInterval: ReturnType<typeof setInterval> | null = null;
-
-    ws.onopen = () => {
-      setWsConnected(true);
-      pingInterval = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ event: "ping" }));
-        }
-      }, 25000);
-    };
-
-    ws.onclose = () => {
-      setWsConnected(false);
-      if (pingInterval) clearInterval(pingInterval);
-    };
-
-    ws.onmessage = (evt) => {
-      const frame = JSON.parse(evt.data);
-      const current = activeChatRef.current;
-
-      if (frame.event === "message.new") {
-        const msg = frame.data as Message;
-        if (current && current.id === msg.chat_id) {
-          setMessages((prev) =>
-            prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
-          );
-          ws.send(
-            JSON.stringify({
-              event: "message.read",
-              data: {
-                chat_type: msg.chat_type,
-                chat_id: msg.chat_id,
-                last_read_message_id: msg.id,
-              },
-            })
-          );
-        }
-        loadChats();
-      } else if (frame.event === "message.ack") {
-        const d = frame.data as {
-          client_message_id: string;
-          message_id: string;
-          status: string;
-        };
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.client_message_id === d.client_message_id
-              ? { ...m, id: d.message_id, status: d.status }
-              : m
-          )
+    const timer = setTimeout(async () => {
+      setSearching(true);
+      try {
+        const users = await apiFetch<User[]>(
+          `/api/v1/users/search?q=${encodeURIComponent(q)}`,
+          token
         );
-        loadChats();
-      } else if (frame.event === "typing.update") {
-        const d = frame.data as { chat_id: string; is_typing: boolean };
-        if (current && current.id === d.chat_id) {
-          setTypingText(d.is_typing ? "Typing..." : "");
-        }
-      } else if (frame.event === "message.receipt") {
-        const d = frame.data as {
-          chat_id: string;
-          message_id: string;
-          status: string;
-        };
-        if (current && current.id === d.chat_id) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === d.message_id ? { ...m, status: d.status } : m
-            )
-          );
-        }
+        setSearchResults(users.filter((u) => u.id !== me.id));
+      } catch {
+        setSearchResults([]);
+      } finally {
+        setSearching(false);
+      }
+    }, 220);
+
+    return () => clearTimeout(timer);
+  }, [searchQuery, token, me.id]);
+
+  const syncGroupMembers = useCallback(
+    (groupId: string) => {
+      apiFetch<GroupDetail>(`/api/v1/chats/groups/${groupId}`, token)
+        .then((detail) => {
+          const names: Record<string, string> = {};
+          detail.members.forEach((m) => {
+            names[m.user_id] = m.display_name;
+          });
+          setSenderNames((prev) => ({ ...prev, ...names }));
+        })
+        .catch(() => {});
+    },
+    [token]
+  );
+
+  const syncActiveMessages = useCallback(
+    async (chat: ActiveChat) => {
+      const base =
+        chat.type === "direct"
+          ? `/api/v1/chats/direct/${chat.id}`
+          : `/api/v1/chats/groups/${chat.id}`;
+      if (chat.type === "group") {
+        syncGroupMembers(chat.id);
+      }
+      try {
+        const res = await apiFetch<{ items: Message[] }>(
+          `${base}/messages`,
+          token
+        );
+        setMessages([...(res.items || [])].reverse());
+      } catch {
+        // Silent background refresh
+      }
+    },
+    [token, syncGroupMembers]
+  );
+
+  // Sync chats and active thread whenever user returns to this tab
+  useEffect(() => {
+    const syncAll = () => {
+      void loadChats();
+      void loadNotifCount();
+      if (activeChatRef.current) {
+        void syncActiveMessages(activeChatRef.current);
       }
     };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") syncAll();
+    };
+    window.addEventListener("focus", syncAll);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", syncAll);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [loadChats, loadNotifCount, syncActiveMessages]);
+
+  // WebSocket lifecycle with automatic reconnect
+  useEffect(() => {
+    let unmounted = false;
+    let attempt = 0;
+    let pingInterval: ReturnType<typeof setInterval> | null = null;
+
+    function connect() {
+      if (unmounted) return;
+      setConnectionState("connecting");
+
+      const ws = new WebSocket(getWsUrl(token));
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (unmounted) {
+          ws.close();
+          return;
+        }
+        attempt = 0;
+        setConnectionState("connected");
+        // Re-sync missed events on reconnect
+        if (hasOpenedWsRef.current) {
+          void loadChats();
+          void loadNotifCount();
+          if (activeChatRef.current) {
+            void syncActiveMessages(activeChatRef.current);
+          }
+        }
+        hasOpenedWsRef.current = true;
+        pingInterval = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ event: "ping" }));
+          }
+        }, 25000);
+      };
+
+      ws.onclose = () => {
+        if (pingInterval) {
+          clearInterval(pingInterval);
+          pingInterval = null;
+        }
+        if (unmounted) return;
+        setConnectionState("disconnected");
+        attempt += 1;
+        const delay = Math.min(1000 * 2 ** (attempt - 1), 15000);
+        reconnectTimerRef.current = setTimeout(connect, delay);
+      };
+
+      ws.onmessage = (evt) => {
+        let frame: { event?: string; data?: Record<string, unknown> };
+        try {
+          frame = JSON.parse(evt.data);
+        } catch {
+          return;
+        }
+        const current = activeChatRef.current;
+
+        if (frame.event === "message.new" && frame.data) {
+          const msg = frame.data as unknown as Message;
+          if (current && current.id === msg.chat_id) {
+            if (msg.chat_type === "group") {
+              syncGroupMembers(msg.chat_id);
+            }
+            setMessages((prev) =>
+              prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+            );
+            setTypingChatId((prev) => (prev === msg.chat_id ? null : prev));
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  event: "message.read",
+                  data: {
+                    chat_type: msg.chat_type,
+                    chat_id: msg.chat_id,
+                    last_read_message_id: msg.id,
+                  },
+                })
+              );
+            }
+          } else {
+            loadNotifCount();
+          }
+          loadChats();
+        } else if (frame.event === "message.ack" && frame.data) {
+          const d = frame.data as {
+            client_message_id: string;
+            message_id: string;
+            status: string;
+          };
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.client_message_id === d.client_message_id
+                ? { ...m, id: d.message_id, status: d.status }
+                : m
+            )
+          );
+          loadChats();
+        } else if (frame.event === "message.updated" && frame.data) {
+          const msg = frame.data as unknown as Message;
+          if (current && current.id === msg.chat_id) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === msg.id ? msg : m))
+            );
+          }
+          loadChats();
+        } else if (frame.event === "message.deleted" && frame.data) {
+          const d = frame.data as {
+            chat_id: string;
+            message_id?: string;
+            id?: string;
+          };
+          const targetId = d.message_id || d.id;
+          if (current && current.id === d.chat_id && targetId) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === targetId
+                  ? { ...m, deleted_at: new Date().toISOString() }
+                  : m
+              )
+            );
+          }
+          loadChats();
+        } else if (frame.event === "typing.update" && frame.data) {
+          const d = frame.data as { chat_id: string; is_typing: boolean };
+          if (current && current.id === d.chat_id) {
+            setTypingChatId(d.is_typing ? d.chat_id : null);
+            if (remoteTypingTimerRef.current) {
+              clearTimeout(remoteTypingTimerRef.current);
+            }
+            if (d.is_typing) {
+              remoteTypingTimerRef.current = setTimeout(
+                () => setTypingChatId(null),
+                4000
+              );
+            }
+          }
+        } else if (frame.event === "message.receipt" && frame.data) {
+          const d = frame.data as {
+            chat_id: string;
+            message_id: string;
+            status: string;
+          };
+          if (current && current.id === d.chat_id) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === d.message_id ? { ...m, status: d.status } : m
+              )
+            );
+          }
+        } else if (frame.event === "presence.update" && frame.data) {
+          const d = frame.data as {
+            user_id: string;
+            status: "online" | "offline";
+          };
+          setPresenceMap((prev) => ({ ...prev, [d.user_id]: d.status }));
+        } else if (frame.event === "error" && frame.data) {
+          const msg = String(frame.data.message || "WebSocket error");
+          setErrorBanner(msg);
+        }
+      };
+    }
+
+    connect();
 
     return () => {
+      unmounted = true;
       if (pingInterval) clearInterval(pingInterval);
-      ws.close();
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (remoteTypingTimerRef.current) {
+        clearTimeout(remoteTypingTimerRef.current);
+      }
+      wsRef.current?.close();
     };
-  }, [token, loadChats]);
+  }, [token, loadChats, loadNotifCount, syncActiveMessages, syncGroupMembers]);
 
-  async function openChat(chat: ActiveChat) {
-    setActiveChat(chat);
-    setTypingText("");
-    setPresenceLabel(chat.type === "group" ? "Group chat" : "Checking status...");
+  const openChat = useCallback(
+    async (chat: ActiveChat) => {
+      setActiveChat(chat);
+      setTypingChatId(null);
+      setLoadingMessages(true);
+      setErrorBanner("");
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(chat));
+      } catch {
+        // Ignore storage quota errors
+      }
 
-    if (chat.type === "direct" && chat.otherUserId) {
-      apiFetch<Presence>(`/api/v1/users/${chat.otherUserId}/presence`, token)
-        .then((p) =>
-          setPresenceLabel(p.status === "online" ? "Online" : "Offline")
-        )
-        .catch(() => setPresenceLabel("Offline"));
+      if (chat.type === "direct" && chat.otherUserId) {
+        apiFetch<Presence>(`/api/v1/users/${chat.otherUserId}/presence`, token)
+          .then((p) => {
+            setPresenceMap((prev) => ({
+              ...prev,
+              [chat.otherUserId!]: p.status,
+            }));
+          })
+          .catch(() => {});
+      } else if (chat.type === "group") {
+        apiFetch<GroupDetail>(`/api/v1/chats/groups/${chat.id}`, token)
+          .then((detail) => {
+            const names: Record<string, string> = {};
+            detail.members.forEach((m) => {
+              names[m.user_id] = m.display_name;
+            });
+            setSenderNames((prev) => ({ ...prev, ...names }));
+          })
+          .catch(() => {});
+      }
+
+      const base =
+        chat.type === "direct"
+          ? `/api/v1/chats/direct/${chat.id}`
+          : `/api/v1/chats/groups/${chat.id}`;
+      try {
+        const res = await apiFetch<{ items: Message[] }>(
+          `${base}/messages`,
+          token
+        );
+        const ordered = [...(res.items || [])].reverse();
+        setMessages(ordered);
+
+        if (ordered.length > 0) {
+          const last = ordered[ordered.length - 1];
+          apiFetch(`${base}/read`, token, {
+            method: "POST",
+            body: JSON.stringify({ last_read_message_id: last.id }),
+          })
+            .then(() => loadChats())
+            .catch(() => {});
+        }
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error ? err.message : "Failed to load messages."
+        );
+        setMessages([]);
+      } finally {
+        setLoadingMessages(false);
+      }
+    },
+    [token, loadChats, storageKey]
+  );
+
+  // Restore last opened chat from localStorage, or auto-open the first chat on desktop
+  useEffect(() => {
+    if (loadingChats || restoredChatRef.current || activeChat) return;
+    restoredChatRef.current = true;
+
+    let cached: ActiveChat | null = null;
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) cached = JSON.parse(raw) as ActiveChat;
+    } catch {
+      cached = null;
     }
 
-    const base =
-      chat.type === "direct"
-        ? `/api/v1/chats/direct/${chat.id}`
-        : `/api/v1/chats/groups/${chat.id}`;
-    const res = await apiFetch<{ items: Message[] }>(`${base}/messages`, token);
-    const ordered = [...(res.items || [])].reverse();
-    setMessages(ordered);
-
-    if (ordered.length > 0) {
-      const last = ordered[ordered.length - 1];
-      await apiFetch(`${base}/read`, token, {
-        method: "POST",
-        body: JSON.stringify({ last_read_message_id: last.id }),
-      }).catch(() => {});
-      loadChats();
+    if (cached) {
+      const exists =
+        cached.type === "direct"
+          ? directChats.some((c) => c.id === cached!.id)
+          : groups.some((g) => g.id === cached!.id);
+      if (exists) {
+        queueMicrotask(() => void openChat(cached!));
+        return;
+      }
     }
-  }
 
-  async function handleSend(e: React.FormEvent) {
-    e.preventDefault();
+    if (typeof window !== "undefined" && window.innerWidth >= 768) {
+      if (directChats.length > 0) {
+        const first = directChats[0];
+        queueMicrotask(
+          () =>
+            void openChat({
+              type: "direct",
+              id: first.id,
+              title: first.participant.display_name,
+              subtitle: `@${first.participant.username}`,
+              otherUserId: first.participant.id,
+            })
+        );
+      } else if (groups.length > 0) {
+        const first = groups[0];
+        queueMicrotask(
+          () =>
+            void openChat({
+              type: "group",
+              id: first.id,
+              title: first.name,
+              subtitle: first.description || `${first.member_count} members`,
+              memberCount: first.member_count,
+            })
+        );
+      }
+    }
+  }, [loadingChats, activeChat, directChats, groups, storageKey, openChat]);
+
+  async function handleSend() {
     if (!activeChat) return;
     const text = draft.trim();
     if (!text) return;
     setDraft("");
 
+    if (typingTimerRef.current) {
+      clearTimeout(typingTimerRef.current);
+    }
+
     const cid = crypto.randomUUID();
     const ws = wsRef.current;
 
     if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          event: "typing.stop",
+          data: { chat_type: activeChat.type, chat_id: activeChat.id },
+        })
+      );
       ws.send(
         JSON.stringify({
           event: "message.send",
@@ -222,16 +544,22 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
         },
       ]);
     } else {
-      const base =
-        activeChat.type === "direct"
-          ? `/api/v1/chats/direct/${activeChat.id}/messages`
-          : `/api/v1/chats/groups/${activeChat.id}/messages`;
-      const saved = await apiFetch<Message>(base, token, {
-        method: "POST",
-        body: JSON.stringify({ client_message_id: cid, content: text }),
-      });
-      setMessages((prev) => [...prev, saved]);
-      loadChats();
+      try {
+        const base =
+          activeChat.type === "direct"
+            ? `/api/v1/chats/direct/${activeChat.id}/messages`
+            : `/api/v1/chats/groups/${activeChat.id}/messages`;
+        const saved = await apiFetch<Message>(base, token, {
+          method: "POST",
+          body: JSON.stringify({ client_message_id: cid, content: text }),
+        });
+        setMessages((prev) => [...prev, saved]);
+        loadChats();
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error ? err.message : "Failed to send message."
+        );
+      }
     }
   }
 
@@ -258,273 +586,391 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
     }, 1500);
   }
 
-  async function handleSearch() {
-    const q = searchQuery.trim();
-    if (!q) return;
-    const users = await apiFetch<User[]>(
-      `/api/v1/users/search?q=${encodeURIComponent(q)}`,
-      token
-    );
-    setSearchResults(users);
+  async function handleEditMessage(messageId: string, content: string) {
+    if (!activeChat) return;
+    const base =
+      activeChat.type === "direct"
+        ? `/api/v1/chats/direct/${activeChat.id}/messages/${messageId}`
+        : `/api/v1/chats/groups/${activeChat.id}/messages/${messageId}`;
+    try {
+      const updated = await apiFetch<Message>(base, token, {
+        method: "PATCH",
+        body: JSON.stringify({ content }),
+      });
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? updated : m))
+      );
+      loadChats();
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Could not edit message."
+      );
+    }
   }
 
-  async function startDirectChat(user: User) {
-    const chat = await apiFetch<DirectChat>("/api/v1/chats/direct", token, {
-      method: "POST",
-      body: JSON.stringify({ recipient_id: user.id }),
-    });
-    setSearchResults([]);
-    setSearchQuery("");
+  async function handleDeleteMessage(messageId: string) {
+    if (!activeChat) return;
+    const base =
+      activeChat.type === "direct"
+        ? `/api/v1/chats/direct/${activeChat.id}/messages/${messageId}`
+        : `/api/v1/chats/groups/${activeChat.id}/messages/${messageId}`;
+    try {
+      await apiFetch(`${base}?scope=everyone`, token, { method: "DELETE" });
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? { ...m, deleted_at: new Date().toISOString() }
+            : m
+        )
+      );
+      loadChats();
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Could not delete message."
+      );
+    }
+  }
+
+  async function handleStartDirectChat(user: User) {
+    try {
+      const chat = await apiFetch<DirectChat>("/api/v1/chats/direct", token, {
+        method: "POST",
+        body: JSON.stringify({ recipient_id: user.id }),
+      });
+      setSearchResults([]);
+      setSearchQuery("");
+      await loadChats();
+      openChat({
+        type: "direct",
+        id: chat.id,
+        title: user.display_name,
+        subtitle: `@${user.username}`,
+        otherUserId: user.id,
+      });
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Could not start direct chat."
+      );
+    }
+  }
+
+  async function handleGroupCreated(group: Group) {
+    setCreateGroupOpen(false);
     await loadChats();
     openChat({
-      type: "direct",
-      id: chat.id,
-      title: user.display_name,
-      otherUserId: user.id,
+      type: "group",
+      id: group.id,
+      title: group.name,
+      subtitle: group.description || `${group.member_count} members`,
+      memberCount: group.member_count,
     });
   }
 
-  async function handleCreateGroup() {
-    const name = window.prompt("Group name:");
-    if (!name || !name.trim()) return;
-    const group = await apiFetch<Group>("/api/v1/chats/groups", token, {
-      method: "POST",
-      body: JSON.stringify({ name: name.trim(), member_ids: [] }),
-    });
-    await loadChats();
-    openChat({ type: "group", id: group.id, title: `# ${group.name}` });
+  async function handleOpenNotifications() {
+    setNotifOpen(true);
+    setLoadingNotifs(true);
+    try {
+      const res = await apiFetch<{ items: NotificationItem[] }>(
+        "/api/v1/notifications?limit=30",
+        token
+      );
+      setNotifications(res.items || []);
+    } catch {
+      setNotifications([]);
+    } finally {
+      setLoadingNotifs(false);
+    }
   }
+
+  async function handleMarkAllNotifsRead() {
+    try {
+      await apiFetch("/api/v1/notifications/read-all", token, {
+        method: "POST",
+      });
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+      setNotifCount(0);
+    } catch {
+      // Ignore error
+    }
+  }
+
+  async function handleSelectNotification(item: NotificationItem) {
+    if (!item.is_read) {
+      apiFetch(`/api/v1/notifications/${item.id}/read`, token, {
+        method: "POST",
+      }).catch(() => {});
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === item.id ? { ...n, is_read: true } : n))
+      );
+      setNotifCount((c) => Math.max(0, c - 1));
+    }
+
+    if (item.reference_type === "direct" && item.reference_id) {
+      const match = directChatsRef.current.find(
+        (c) => c.id === item.reference_id
+      );
+      if (match) {
+        setNotifOpen(false);
+        openChat({
+          type: "direct",
+          id: match.id,
+          title: match.participant.display_name,
+          subtitle: `@${match.participant.username}`,
+          otherUserId: match.participant.id,
+        });
+      }
+    } else if (item.reference_type === "group" && item.reference_id) {
+      const match = groupsRef.current.find((g) => g.id === item.reference_id);
+      if (match) {
+        setNotifOpen(false);
+        openChat({
+          type: "group",
+          id: match.id,
+          title: match.name,
+          subtitle: match.description || `${match.member_count} members`,
+          memberCount: match.member_count,
+        });
+      }
+    }
+  }
+
+  const activePresence =
+    activeChat?.type === "direct" && activeChat.otherUserId
+      ? presenceMap[activeChat.otherUserId]
+      : undefined;
+
+  const isTypingInActive = Boolean(
+    activeChat && typingChatId === activeChat.id
+  );
 
   return (
-    <div className="grid h-screen grid-cols-[300px_1fr] bg-slate-950 text-slate-100">
-      {/* Sidebar */}
-      <aside className="flex flex-col overflow-hidden border-r border-slate-800 bg-slate-900">
-        <div className="flex items-center justify-between border-b border-slate-800 p-3.5">
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold">
-              {me.display_name} (@{me.username})
-            </div>
-            <div className="flex items-center gap-1.5 text-xs text-slate-400">
-              <span
-                className={`inline-block h-2 w-2 rounded-full ${
-                  wsConnected ? "bg-emerald-500" : "bg-red-500"
-                }`}
-              />
-              {wsConnected ? "Connected" : "Disconnected"}
-            </div>
-          </div>
-          <button
-            onClick={onLogout}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs hover:bg-slate-700"
-          >
-            Logout
-          </button>
-        </div>
-
-        <div className="flex flex-col gap-2 border-b border-slate-800 p-3">
-          <div className="flex gap-1.5">
-            <input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-              placeholder="Search users..."
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-            />
-            <button
-              onClick={handleSearch}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium hover:bg-slate-700"
-            >
-              Find
-            </button>
-          </div>
-
-          {searchResults.length > 0 && (
-            <div className="flex flex-col gap-1">
-              {searchResults.map((u) => (
-                <div
-                  key={u.id}
-                  className="flex items-center justify-between rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs"
-                >
-                  <span className="truncate">
-                    {u.display_name} (@{u.username})
-                  </span>
-                  <button
-                    onClick={() => startDirectChat(u)}
-                    className="ml-2 rounded bg-blue-600 px-2 py-0.5 text-xs hover:bg-blue-500"
-                  >
-                    Chat
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <button
-            onClick={handleCreateGroup}
-            className="w-full rounded-lg border border-slate-700 bg-slate-800 py-1.5 text-xs font-medium hover:bg-slate-700"
-          >
-            + New Group
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-2">
-          <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wider text-slate-400">
-            Direct Chats
-          </div>
-          {directChats.map((c) => (
-            <button
-              key={c.id}
-              onClick={() =>
-                openChat({
-                  type: "direct",
-                  id: c.id,
-                  title: c.participant.display_name,
-                  otherUserId: c.participant.id,
-                })
-              }
-              className={`mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition ${
-                activeChat?.id === c.id
-                  ? "bg-blue-600 text-white"
-                  : "hover:bg-slate-800"
-              }`}
-            >
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-medium">
-                  {c.participant.display_name}
-                </div>
-                <div
-                  className={`truncate text-xs ${
-                    activeChat?.id === c.id ? "text-blue-100" : "text-slate-400"
-                  }`}
-                >
-                  {c.last_message?.content || "No messages yet"}
-                </div>
-              </div>
-              {c.unread_count > 0 && (
-                <span className="ml-2 rounded-full bg-blue-500 px-2 py-0.5 text-[11px] font-semibold text-white">
-                  {c.unread_count}
-                </span>
-              )}
-            </button>
-          ))}
-
-          <div className="mt-3 px-2 py-1 text-[11px] font-medium uppercase tracking-wider text-slate-400">
-            Groups
-          </div>
-          {groups.map((g) => (
-            <button
-              key={g.id}
-              onClick={() =>
-                openChat({ type: "group", id: g.id, title: `# ${g.name}` })
-              }
-              className={`mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition ${
-                activeChat?.id === g.id
-                  ? "bg-blue-600 text-white"
-                  : "hover:bg-slate-800"
-              }`}
-            >
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-medium"># {g.name}</div>
-                <div
-                  className={`truncate text-xs ${
-                    activeChat?.id === g.id ? "text-blue-100" : "text-slate-400"
-                  }`}
-                >
-                  {g.last_message?.content || `${g.member_count} members`}
-                </div>
-              </div>
-              {g.unread_count > 0 && (
-                <span className="ml-2 rounded-full bg-blue-500 px-2 py-0.5 text-[11px] font-semibold text-white">
-                  {g.unread_count}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
-      </aside>
+    <div className="flex h-dvh w-full overflow-hidden bg-[#09090B] text-[#FAFAFA]">
+      {/* Sidebar: full width on mobile when no chat is selected, fixed width on md+ */}
+      <div
+        className={`h-full w-full shrink-0 md:block md:w-[300px] lg:w-[320px] ${
+          activeChat ? "hidden" : "block"
+        }`}
+      >
+        <Sidebar
+          me={me}
+          connectionState={connectionState}
+          directChats={directChats}
+          groups={groups}
+          activeChat={activeChat}
+          loadingChats={loadingChats}
+          presenceMap={presenceMap}
+          searchQuery={searchQuery}
+          searchResults={searchResults}
+          searching={searching}
+          onSearchChange={(val) => {
+            setSearchQuery(val);
+            if (!val.trim()) {
+              setSearchResults([]);
+              setSearching(false);
+            }
+          }}
+          onClearSearch={() => {
+            setSearchQuery("");
+            setSearchResults([]);
+          }}
+          onStartDirectChat={handleStartDirectChat}
+          onSelectChat={openChat}
+          onOpenCreateGroup={() => setCreateGroupOpen(true)}
+          onLogout={onLogout}
+        />
+      </div>
 
       {/* Main chat pane */}
-      <main className="flex h-screen flex-col">
-        <header className="flex min-h-[60px] items-center justify-between border-b border-slate-800 bg-slate-900 px-5">
-          <div>
-            <div className="font-semibold">
-              {activeChat ? activeChat.title : "Select a chat"}
-            </div>
-            <div className="text-xs text-slate-400">
-              {activeChat
-                ? presenceLabel
-                : "Pick a direct chat or group from the left"}
-            </div>
+      <main
+        className={`flex h-full min-w-0 flex-1 flex-col bg-[#09090B] ${
+          activeChat ? "flex" : "hidden md:flex"
+        }`}
+      >
+        {/* Header */}
+        <header className="flex h-14 shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#111114] px-4 sm:px-5">
+          <div className="flex min-w-0 items-center gap-3">
+            {activeChat && (
+              <button
+                type="button"
+                onClick={() => setActiveChat(null)}
+                aria-label="Back to conversations"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100 md:hidden"
+              >
+                <ArrowLeftIcon className="h-4 w-4" />
+              </button>
+            )}
+
+            {activeChat ? (
+              <>
+                <Avatar
+                  name={activeChat.title}
+                  size="sm"
+                  isGroup={activeChat.type === "group"}
+                  status={activePresence}
+                />
+                <div className="min-w-0">
+                  <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-100">
+                    {activeChat.type === "group"
+                      ? `# ${activeChat.title}`
+                      : activeChat.title}
+                  </h1>
+                  <p className="truncate text-[11px] text-zinc-400">
+                    {isTypingInActive ? (
+                      <span className="text-emerald-400">Typing...</span>
+                    ) : activeChat.type === "direct" ? (
+                      activePresence === "online" ? (
+                        <span className="text-emerald-400">Online</span>
+                      ) : activePresence === "offline" ? (
+                        "Offline"
+                      ) : (
+                        activeChat.subtitle || "Direct message"
+                      )
+                    ) : (
+                      activeChat.subtitle ||
+                      `${activeChat.memberCount ?? 0} members`
+                    )}
+                  </p>
+                </div>
+              </>
+            ) : (
+              <div>
+                <h1 className="text-sm font-semibold text-zinc-200">
+                  Messages
+                </h1>
+                <p className="text-[11px] text-zinc-400">
+                  Select a conversation to start messaging
+                </p>
+              </div>
+            )}
           </div>
-          <div className="text-xs text-slate-400">
-            Notifications: {notifCount} unread
+
+          <div className="flex items-center gap-2">
+            {activeChat?.type === "group" && (
+              <button
+                type="button"
+                onClick={() => setAddMemberOpen(true)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+              >
+                <UsersIcon className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Invite</span>
+              </button>
+            )}
+
+            {connectionState !== "connected" && (
+              <span
+                className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium sm:inline-flex ${
+                  connectionState === "connecting"
+                    ? "border-amber-500/25 bg-amber-500/10 text-amber-300"
+                    : "border-red-500/25 bg-red-500/10 text-red-300"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    connectionState === "connecting"
+                      ? "animate-pulse bg-amber-400"
+                      : "bg-red-400"
+                  }`}
+                />
+                {connectionState === "connecting"
+                  ? "Reconnecting..."
+                  : "Offline"}
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={handleOpenNotifications}
+              aria-label={`Notifications (${notifCount} unread)`}
+              className="relative inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03] text-zinc-300 transition hover:bg-white/[0.08] hover:text-zinc-100"
+            >
+              <BellIcon className="h-4 w-4" />
+              {notifCount > 0 && (
+                <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#FAFAFA] px-1 text-[10px] font-bold leading-none tabular-nums text-[#09090B]">
+                  {notifCount > 9 ? "9+" : notifCount}
+                </span>
+              )}
+            </button>
           </div>
         </header>
 
-        <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto p-5">
-          {!activeChat ? (
-            <div className="m-auto text-sm text-slate-500">
-              No conversation selected.
-            </div>
-          ) : messages.length === 0 ? (
-            <div className="m-auto text-sm text-slate-500">Say hi!</div>
-          ) : (
-            messages.map((m) => {
-              const mine = m.sender_id === me.id;
-              return (
-                <div
-                  key={m.id}
-                  className={`max-w-[68%] rounded-xl px-3.5 py-2 text-sm leading-relaxed ${
-                    mine
-                      ? "self-end bg-blue-600 text-white"
-                      : "self-start bg-slate-800 text-slate-100"
-                  }`}
-                >
-                  <div className="break-words">
-                    {m.deleted_at ? "Message deleted" : m.content}
-                  </div>
-                  <div
-                    className={`mt-1 text-right text-[11px] ${
-                      mine ? "text-blue-100" : "text-slate-400"
-                    }`}
-                  >
-                    {new Date(m.created_at).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}{" "}
-                    {mine && (m.status === "read" ? "✓✓" : "✓")}
-                  </div>
-                </div>
-              );
-            })
-          )}
-          <div ref={bottomRef} />
-        </div>
-
-        <div className="min-h-[18px] px-5 pb-1 text-xs text-slate-400">
-          {typingText}
-        </div>
-
-        <form
-          onSubmit={handleSend}
-          className="flex gap-2.5 border-t border-slate-800 bg-slate-900 p-3.5"
-        >
-          <input
-            value={draft}
-            onChange={(e) => handleDraftChange(e.target.value)}
-            disabled={!activeChat}
-            placeholder="Type a message..."
-            className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm focus:border-blue-500 focus:outline-none disabled:opacity-50"
-          />
-          <button
-            type="submit"
-            disabled={!activeChat}
-            className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+        {/* Inline error banner */}
+        {errorBanner && (
+          <div
+            role="alert"
+            className="flex items-center justify-between border-b border-red-500/20 bg-red-500/10 px-4 py-2 text-xs text-red-300"
           >
-            Send
-          </button>
-        </form>
+            <span className="truncate">{errorBanner}</span>
+            <button
+              type="button"
+              onClick={() => setErrorBanner("")}
+              aria-label="Dismiss error"
+              className="ml-3 rounded p-0.5 text-red-300/80 hover:text-red-100"
+            >
+              <XIcon className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        <MessageList
+          key={activeChat?.id ?? "none"}
+          me={me}
+          activeChat={activeChat}
+          messages={messages}
+          loading={loadingMessages}
+          isTyping={isTypingInActive}
+          recipientOnline={activePresence === "online"}
+          senderNames={senderNames}
+          onEditMessage={handleEditMessage}
+          onDeleteMessage={handleDeleteMessage}
+          onOpenCreateGroup={() => setCreateGroupOpen(true)}
+        />
+
+        {activeChat && (
+          <Composer
+            value={draft}
+            disabled={false}
+            placeholder={
+              activeChat.type === "group"
+                ? `Message #${activeChat.title}`
+                : `Message ${activeChat.title}`
+            }
+            onChange={handleDraftChange}
+            onSubmit={handleSend}
+          />
+        )}
       </main>
+
+      {createGroupOpen && (
+        <CreateGroupModal
+          token={token}
+          onClose={() => setCreateGroupOpen(false)}
+          onCreated={handleGroupCreated}
+        />
+      )}
+
+      {addMemberOpen && activeChat?.type === "group" && (
+        <AddMemberModal
+          token={token}
+          groupId={activeChat.id}
+          groupName={activeChat.title}
+          onClose={() => setAddMemberOpen(false)}
+          onAdded={() => {
+            setAddMemberOpen(false);
+            loadChats();
+            openChat(activeChat);
+          }}
+        />
+      )}
+
+      <NotificationsDrawer
+        open={notifOpen}
+        items={notifications}
+        loading={loadingNotifs}
+        unreadCount={notifCount}
+        onClose={() => setNotifOpen(false)}
+        onMarkAllRead={handleMarkAllNotifsRead}
+        onSelectNotification={handleSelectNotification}
+      />
     </div>
   );
 }
