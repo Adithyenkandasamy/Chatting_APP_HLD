@@ -10,12 +10,14 @@ from app.core.database import get_db
 from app.core.exceptions import register_exception_handlers
 from app.core.lifespan import lifespan
 from app.core.redis import get_redis
+from app.ws.handler import router as ws_router
 
 
 def create_app() -> FastAPI:
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     register_exception_handlers(app)
     app.include_router(api_router)
+    app.include_router(ws_router)
     return app
 
 
