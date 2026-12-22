@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import bcrypt
 import jwt
 
-from app.config import settings
+from app.core.config import settings
 
 
 def hash_password(password: str) -> str:

@@ -5,9 +5,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.database import Base, get_db
+from app.core.database import Base, get_db
+from app.core.redis import get_redis
 from app.main import app
-from app.redis_client import get_redis
 
 
 @pytest.fixture

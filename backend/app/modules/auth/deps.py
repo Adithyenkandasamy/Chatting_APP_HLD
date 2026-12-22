@@ -1,21 +1,15 @@
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
-from app.models import User
-from app.security import decode_access_token
+from app.core.database import get_db
+from app.core.exceptions import AppError
+from app.core.security import decode_access_token
+from app.modules.auth.models import User
 
 bearer_scheme = HTTPBearer(auto_error=False)
-
-
-class AppError(HTTPException):
-    def __init__(self, status_code: int, code: str, message: str) -> None:
-        self.code = code
-        self.message = message
-        super().__init__(status_code=status_code, detail=message)
 
 
 async def get_current_user(

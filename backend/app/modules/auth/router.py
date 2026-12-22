@@ -4,18 +4,9 @@ from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
-from app.deps import AppError, get_current_user
-from app.models import Session, User
-from app.schemas import (
-    LoginRequest,
-    LogoutRequest,
-    RefreshRequest,
-    RegisterRequest,
-    TokenResponse,
-    UserResponse,
-)
-from app.security import (
+from app.core.database import get_db
+from app.core.exceptions import AppError
+from app.core.security import (
     create_access_token,
     generate_refresh_token,
     hash_password,
@@ -23,14 +14,22 @@ from app.security import (
     refresh_token_expiry,
     verify_password,
 )
+from app.modules.auth.deps import get_current_user
+from app.modules.auth.models import Session, User
+from app.modules.auth.schemas import (
+    LoginRequest,
+    LogoutRequest,
+    RefreshRequest,
+    RegisterRequest,
+    TokenResponse,
+    UserResponse,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 def _as_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
 async def _issue_tokens(db: AsyncSession, user: User) -> TokenResponse:
@@ -108,7 +107,6 @@ async def refresh(payload: RefreshRequest, db: AsyncSession = Depends(get_db)) -
     if user is None:
         raise AppError(status.HTTP_401_UNAUTHORIZED, "UNAUTHORIZED", "User no longer exists.")
 
-    # Rotate refresh token: revoke the old session before issuing a new one.
     session.revoked_at = now
     return await _issue_tokens(db, user)
 

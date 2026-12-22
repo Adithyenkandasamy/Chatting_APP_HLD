@@ -6,15 +6,16 @@ from redis.asyncio import Redis
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
-from app.deps import AppError, get_current_user
-from app.models import User
-from app.redis_client import get_redis
-from app.schemas import (
+from app.core.database import get_db
+from app.core.exceptions import AppError
+from app.core.redis import get_redis
+from app.modules.auth.deps import get_current_user
+from app.modules.auth.models import User
+from app.modules.auth.schemas import UserResponse
+from app.modules.users.schemas import (
     PresenceResponse,
     PublicUserResponse,
     UpdateProfileRequest,
-    UserResponse,
 )
 
 router = APIRouter(prefix="/users", tags=["users"])
@@ -33,8 +34,6 @@ async def update_me(
 
     await db.commit()
     await db.refresh(current_user)
-
-    # Invalidate cached profile (see docs/SCALING_AND_CACHING.md).
     await redis.delete(f"user:profile:{current_user.id}")
 
     return UserResponse.model_validate(current_user)

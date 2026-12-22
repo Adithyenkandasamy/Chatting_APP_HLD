@@ -1,50 +1,27 @@
-from contextlib import asynccontextmanager
+from fastapi import FastAPI
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-
-from app.config import settings
-from app.database import Base, engine
-from app.deps import AppError
-from app.redis_client import close_redis, init_redis
-from app.routers import auth, users
+from app.api.router import api_router
+from app.core.config import settings
+from app.core.exceptions import register_exception_handlers
+from app.core.lifespan import lifespan
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    await init_redis()
-    try:
-        yield
-    finally:
-        await close_redis()
-        await engine.dispose()
+def create_app() -> FastAPI:
+    app = FastAPI(title=settings.app_name, lifespan=lifespan)
+
+    register_exception_handlers(app)
+    app.include_router(api_router)
+
+   
+    @app.get("/health", tags=["health"])
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return app
 
 
-app = FastAPI(title=settings.app_name, lifespan=lifespan)
+app = create_app()
 
-
-@app.exception_handler(AppError)
-async def app_error_handler(_: Request, exc: AppError) -> JSONResponse:
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"error": {"code": exc.code, "message": exc.message}},
-    )
-
-
-@app.exception_handler(HTTPException)
-async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"error": {"code": "HTTP_ERROR", "message": str(exc.detail)}},
-    )
-
-
-@app.get("/health", tags=["health"])
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
-app.include_router(auth.router, prefix="/api/v1")
-app.include_router(users.router, prefix="/api/v1")
+@app.get("/")
+async def root() -> dict[str, str]:
+    return {"message": "Welcome to the FastAPI Chat Backend!"}
