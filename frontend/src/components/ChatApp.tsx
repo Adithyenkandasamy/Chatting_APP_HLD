@@ -122,6 +122,40 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
     return () => clearTimeout(timer);
   }, [loadChats, loadNotifCount]);
 
+  // Fetch initial online presence for all direct chat participants
+  const refreshAllPresence = useCallback(
+    (chats: DirectChat[]) => {
+      if (chats.length === 0) return;
+      const ids = chats.map((c) => c.participant.id);
+      Promise.allSettled(
+        ids.map((uid) =>
+          apiFetch<Presence>(`/api/v1/users/${uid}/presence`, token)
+        )
+      ).then((results) => {
+        const updates: Record<string, "online" | "offline"> = {};
+        results.forEach((res, idx) => {
+          if (res.status === "fulfilled") {
+            updates[ids[idx]] = res.value.status;
+          }
+        });
+        if (Object.keys(updates).length > 0) {
+          setPresenceMap((prev) => ({ ...prev, ...updates }));
+        }
+      });
+    },
+    [token]
+  );
+
+  useEffect(() => {
+    if (directChats.length === 0) return;
+    const missing = directChats.filter(
+      (c) => presenceMap[c.participant.id] === undefined
+    );
+    if (missing.length > 0) {
+      refreshAllPresence(missing);
+    }
+  }, [directChats, presenceMap, refreshAllPresence]);
+
   // Debounced user search
   useEffect(() => {
     const q = searchQuery.trim();
@@ -189,6 +223,7 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
     const syncAll = () => {
       void loadChats();
       void loadNotifCount();
+      refreshAllPresence(directChatsRef.current);
       if (activeChatRef.current) {
         void syncActiveMessages(activeChatRef.current);
       }
@@ -202,7 +237,7 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
       window.removeEventListener("focus", syncAll);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [loadChats, loadNotifCount, syncActiveMessages]);
+  }, [loadChats, loadNotifCount, syncActiveMessages, refreshAllPresence]);
 
   // WebSocket lifecycle with automatic reconnect
   useEffect(() => {
