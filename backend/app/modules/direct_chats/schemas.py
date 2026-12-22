@@ -13,13 +13,13 @@ class CreateDirectChatRequest(BaseModel):
 
 class SendMessageRequest(BaseModel):
     client_message_id: uuid.UUID
-    content: str = Field(min_length=1, max_length=4000)
+    content: str = Field(min_length=1, max_length=100000)
     type: Literal["text", "image", "file"] = "text"
     reply_to_id: uuid.UUID | None = None
 
 
 class EditMessageRequest(BaseModel):
-    content: str = Field(min_length=1, max_length=4000)
+    content: str = Field(min_length=1, max_length=100000)
 
 
 class MarkReadRequest(BaseModel):

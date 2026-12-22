@@ -11,7 +11,7 @@ interface ComposerProps {
   onSubmit: () => void;
 }
 
-const MAX_LENGTH = 4000;
+const MAX_LENGTH = 100_000;
 
 export function Composer({
   value,

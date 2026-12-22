@@ -181,6 +181,22 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
     return () => clearTimeout(timer);
   }, [searchQuery, token, me.id]);
 
+  const msgCacheKey = useCallback(
+    (chatId: string) => `relay_msgs_${me.id}_${chatId}`,
+    [me.id]
+  );
+
+  const cacheMessages = useCallback(
+    (chatId: string, items: Message[]) => {
+      try {
+        localStorage.setItem(msgCacheKey(chatId), JSON.stringify(items.slice(-200)));
+      } catch {
+        // Ignore storage quota errors
+      }
+    },
+    [msgCacheKey]
+  );
+
   const syncGroupMembers = useCallback(
     (groupId: string) => {
       apiFetch<GroupDetail>(`/api/v1/chats/groups/${groupId}`, token)
@@ -210,12 +226,14 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
           `${base}/messages`,
           token
         );
-        setMessages([...(res.items || [])].reverse());
+        const ordered = [...(res.items || [])].reverse();
+        setMessages(ordered);
+        cacheMessages(chat.id, ordered);
       } catch {
         // Silent background refresh
       }
     },
-    [token, syncGroupMembers]
+    [token, syncGroupMembers, cacheMessages]
   );
 
   // Sync chats and active thread whenever user returns to this tab
@@ -458,6 +476,7 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
         );
         const ordered = [...(res.items || [])].reverse();
         setMessages(ordered);
+        cacheMessages(chat.id, ordered);
 
         if (ordered.length > 0) {
           const last = ordered[ordered.length - 1];
@@ -469,6 +488,17 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
             .catch(() => {});
         }
       } catch (err) {
+        // Fall back to locally cached messages when offline
+        try {
+          const cached = localStorage.getItem(msgCacheKey(chat.id));
+          if (cached) {
+            setMessages(JSON.parse(cached) as Message[]);
+            setErrorBanner("Offline mode: showing cached messages.");
+            return;
+          }
+        } catch {
+          // Ignore parse errors
+        }
         setErrorBanner(
           err instanceof Error ? err.message : "Failed to load messages."
         );
@@ -477,7 +507,7 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
         setLoadingMessages(false);
       }
     },
-    [token, loadChats, storageKey]
+    [token, loadChats, storageKey, cacheMessages, msgCacheKey]
   );
 
   // Restore last opened chat from localStorage, or auto-open the first chat on desktop
@@ -543,28 +573,32 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
       clearTimeout(typingTimerRef.current);
     }
 
-    const cid = crypto.randomUUID();
     const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setErrorBanner("You are offline. Reconnect to send new messages.");
+      return;
+    }
 
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(
-        JSON.stringify({
-          event: "typing.stop",
-          data: { chat_type: activeChat.type, chat_id: activeChat.id },
-        })
-      );
-      ws.send(
-        JSON.stringify({
-          event: "message.send",
-          data: {
-            client_message_id: cid,
-            chat_type: activeChat.type,
-            chat_id: activeChat.id,
-            content: text,
-          },
-        })
-      );
-      setMessages((prev) => [
+    const cid = crypto.randomUUID();
+    ws.send(
+      JSON.stringify({
+        event: "typing.stop",
+        data: { chat_type: activeChat.type, chat_id: activeChat.id },
+      })
+    );
+    ws.send(
+      JSON.stringify({
+        event: "message.send",
+        data: {
+          client_message_id: cid,
+          chat_type: activeChat.type,
+          chat_id: activeChat.id,
+          content: text,
+        },
+      })
+    );
+    setMessages((prev) => {
+      const next = [
         ...prev,
         {
           id: cid,
@@ -577,25 +611,10 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
           status: "sent",
           created_at: new Date().toISOString(),
         },
-      ]);
-    } else {
-      try {
-        const base =
-          activeChat.type === "direct"
-            ? `/api/v1/chats/direct/${activeChat.id}/messages`
-            : `/api/v1/chats/groups/${activeChat.id}/messages`;
-        const saved = await apiFetch<Message>(base, token, {
-          method: "POST",
-          body: JSON.stringify({ client_message_id: cid, content: text }),
-        });
-        setMessages((prev) => [...prev, saved]);
-        loadChats();
-      } catch (err) {
-        setErrorBanner(
-          err instanceof Error ? err.message : "Failed to send message."
-        );
-      }
-    }
+      ];
+      cacheMessages(activeChat.id, next);
+      return next;
+    });
   }
 
   function handleDraftChange(value: string) {
@@ -963,11 +982,13 @@ export function ChatApp({ me, token, onLogout }: ChatAppProps) {
         {activeChat && (
           <Composer
             value={draft}
-            disabled={false}
+            disabled={connectionState !== "connected"}
             placeholder={
-              activeChat.type === "group"
-                ? `Message #${activeChat.title}`
-                : `Message ${activeChat.title}`
+              connectionState !== "connected"
+                ? "Offline — reconnect to send messages"
+                : activeChat.type === "group"
+                  ? `Message #${activeChat.title}`
+                  : `Message ${activeChat.title}`
             }
             onChange={handleDraftChange}
             onSubmit={handleSend}
