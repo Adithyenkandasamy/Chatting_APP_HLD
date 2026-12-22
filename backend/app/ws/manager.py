@@ -36,9 +36,6 @@ class ConnectionManager:
     async def refresh_presence(self, user_id: uuid.UUID, redis: Redis) -> None:
         await redis.set(f"online:{user_id}", "ws-local", ex=PRESENCE_TTL_SECONDS)
 
-    def is_connected_locally(self, user_id: uuid.UUID) -> bool:
-        return bool(self._connections.get(user_id))
-
     async def send_to_user(self, user_id: uuid.UUID, payload: dict[str, Any]) -> bool:
         """Send JSON payload to all active sockets of a user. Returns True if delivered."""
         sockets = list(self._connections.get(user_id, ()))
