@@ -104,7 +104,7 @@ async def create_or_get_chat(
     recipient_res = await db.execute(select(User).where(User.id == recipient_id))
     if recipient_res.scalar_one_or_none() is None:
         raise AppError(status.HTTP_404_NOT_FOUND, "NOT_FOUND", "Recipient user not found.")
-
+    
     u1, u2 = _normalize_pair(current_user_id, recipient_id)
     result = await db.execute(
         select(DirectChat).where(DirectChat.user1_id == u1, DirectChat.user2_id == u2)

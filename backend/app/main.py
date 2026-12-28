@@ -45,8 +45,7 @@ async def health() -> dict[str, str]:
 @app.get("/readyz", tags=["health"])
 async def readyz(
     db: AsyncSession = Depends(get_db),
-    redis: Redis = Depends(get_redis),
-) -> JSONResponse:
+    redis: Redis = Depends(get_redis),) -> JSONResponse:
     # Check DB connection
     try:
         await db.execute(text("SELECT 1"))

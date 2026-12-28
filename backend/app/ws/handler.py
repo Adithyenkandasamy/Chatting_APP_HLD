@@ -190,6 +190,9 @@ async def websocket_endpoint(
         await websocket.close(code=4401, reason="User not found")
         return
 
+    # End the read transaction so an idle socket doesn't hold a pooled DB connection.
+    await db.commit()
+
     await manager.connect(user.id, websocket, redis)
 
     try:
@@ -214,6 +217,9 @@ async def websocket_endpoint(
                 await _send_error(websocket, exc.code, exc.message)
             except (KeyError, ValueError) as exc:
                 await _send_error(websocket, "INVALID_PAYLOAD", f"Malformed event payload: {exc}")
+            finally:
+                # Release the DB connection before waiting for the next frame.
+                await db.commit()
     except WebSocketDisconnect:
         pass
     finally:
