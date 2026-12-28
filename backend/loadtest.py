@@ -31,11 +31,12 @@ async def register_user(client: httpx.AsyncClient, tag: str) -> dict:
         json={
             "username": uid,
             "display_name": f"Load {tag}",
-            "email": f"{uid}@loadtest.local",
+            "email": f"{uid}@example.com",
             "password": "password123",
         },
     )
-    res.raise_for_status()
+    if res.is_error:
+        raise RuntimeError(f"HTTP {res.status_code}: {res.text}")
     return res.json()
 
 
