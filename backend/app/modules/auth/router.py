@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Response, status
@@ -64,10 +65,11 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
             "An account with this email or username already exists.",
         )
 
+    password_hash = await asyncio.to_thread(hash_password, payload.password)
     user = User(
         username=payload.username.lower(),
         email=payload.email.lower(),
-        password_hash=hash_password(payload.password),
+        password_hash=password_hash,
         display_name=payload.display_name.strip(),
     )
     db.add(user)
@@ -79,7 +81,9 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
 async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
     result = await db.execute(select(User).where(User.email == payload.email.lower()))
     user = result.scalar_one_or_none()
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None or not await asyncio.to_thread(
+        verify_password, payload.password, user.password_hash
+    ):
         raise AppError(
             status.HTTP_401_UNAUTHORIZED,
             "INVALID_CREDENTIALS",

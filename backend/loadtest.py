@@ -113,7 +113,7 @@ async def run_pair(
             hist.raise_for_status()
             read_latencies.append((time.perf_counter() - t_read) * 1000)
         except Exception as exc:
-            errors.append(f"pair {pair_idx}: {exc}")
+            errors.append(f"pair {pair_idx}: {exc!r}")
 
 
 async def main() -> None:
