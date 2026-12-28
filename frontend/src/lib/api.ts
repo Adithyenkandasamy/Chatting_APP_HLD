@@ -24,12 +24,20 @@ export async function apiFetch<T>(
     return null as T;
   }
 
-  const body = await res.json().catch(() => ({}));
+  const body = (await res.json().catch(() => ({}))) as {
+    error?: { message?: string };
+    detail?: string | Array<{ loc?: Array<string | number>; msg?: string }>;
+  };
   if (!res.ok) {
-    const message =
-      (body as { error?: { message?: string } })?.error?.message ||
-      `HTTP ${res.status}`;
-    throw new Error(message);
+    let message = body?.error?.message;
+    if (!message && Array.isArray(body?.detail) && body.detail.length > 0) {
+      const first = body.detail[0];
+      const field = first.loc?.[first.loc.length - 1];
+      message = field ? `${String(field)}: ${first.msg}` : first.msg;
+    } else if (!message && typeof body?.detail === "string") {
+      message = body.detail;
+    }
+    throw new Error(message || `HTTP ${res.status}`);
   }
   return body as T;
 }
